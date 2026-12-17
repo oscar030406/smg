@@ -4672,4 +4672,90 @@ mod tests {
             assert_eq!(t1, want_t);
         }
     }
+
+    /// Pins `F32PatchFormula` reproduction, 1-ULP rejection, and dirty-buffer writes.
+    #[test]
+    fn f32_patch_formula_reproduces_every_byte_and_rejects_mismatched_tables() {
+        let mean = [0.5_f64; 3];
+        let std = [0.5_f64; 3];
+        let levels: [[[u8; 4]; 256]; 3] = std::array::from_fn(|ch| {
+            let inv = 1.0 / std[ch];
+            std::array::from_fn(|lv| {
+                let rescaled = (lv as f64 / 255.0) as f32;
+                let centred = (f64::from(rescaled) - mean[ch]) as f32;
+                ((f64::from(centred) * inv) as f32).to_le_bytes()
+            })
+        });
+        let formula = F32PatchFormula::reproducing(&mean, &std, &levels);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let formula = formula.expect("mean=0.5 std=0.5 must reproduce every f32 byte");
+            // Flipping one bit in any channel must cause `reproducing` to decline.
+            for ch in 0..3 {
+                let mut bad = levels;
+                bad[ch][127][0] ^= 1;
+                assert!(
+                    F32PatchFormula::reproducing(&mean, &std, &bad).is_none(),
+                    "1-ULP mismatch on channel {ch} must be rejected"
+                );
+            }
+            // Contiguous `write_run` across every tail length 0..=65 into dirty 0xA5 buffers.
+            let src = lcg_bytes(65, 19);
+            for len in 0..=65 {
+                for (ch, ch_levels) in levels.iter().enumerate() {
+                    let mut got = vec![0xA5u8; len * 4];
+                    formula.write_run(&mut got, &src[..len], ch);
+                    let want: Vec<u8> = src[..len]
+                        .iter()
+                        .flat_map(|&b| ch_levels[usize::from(b)])
+                        .collect();
+                    assert_eq!(got, want, "write_run len={len} ch={ch}");
+                }
+            }
+            // Gathered `write_patches` across patch sizes 1..=20 and edges into dirty 0xA5.
+            for patch in [1usize, 3, 7, 8, 14, 15, 16, 17, 20] {
+                for (w, h) in [
+                    (1, 1),
+                    (1, patch + 3),
+                    (patch + 3, 1),
+                    (2 * patch + 5, 2 * patch + 3),
+                ] {
+                    let gw = w.div_ceil(patch);
+                    let gh = h.div_ceil(patch);
+                    let layout = PatchGrid {
+                        image: (w, h),
+                        grid: (gw, gh),
+                        patch,
+                    };
+                    let rgb = lcg_bytes(w * h * 3, (patch * 31 + w) as u32);
+                    let mut got = vec![0xA5u8; gw * gh * 3 * patch * patch * 4];
+                    formula.write_patches(&mut got, &rgb, &layout);
+                    let mut want = Vec::with_capacity(got.len());
+                    for py in 0..gh {
+                        for px in 0..gw {
+                            for ch in 0..3 {
+                                for r in 0..patch {
+                                    for c in 0..patch {
+                                        let y = py * patch + r;
+                                        let x = px * patch + c;
+                                        let v = if y < h && x < w {
+                                            rgb[(y * w + x) * 3 + ch]
+                                        } else {
+                                            0
+                                        };
+                                        want.extend_from_slice(&levels[ch][usize::from(v)]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(got, want, "write_patches patch={patch} {w}x{h}");
+                }
+            }
+        } else {
+            assert!(formula.is_none());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(formula.is_none());
+    }
 }

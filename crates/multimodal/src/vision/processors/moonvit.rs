@@ -1697,6 +1697,9 @@ mod tests {
         let formula =
             WireWriter::for_patches(&wire_norm(&params_with_patch(14)), EncoderDtype::BFloat16)
                 .is_some();
+        let p14 = params_with_patch(14);
+        let f32_levels = normalized_levels(&p14.mean, &p14.std).map(|ch| ch.map(f32::to_le_bytes));
+        let f32_formula = F32PatchFormula::reproducing(&p14.mean, &p14.std, &f32_levels).is_some();
         for patch in 0..=20 {
             assert!(
                 matches!(PatchRoad::of(None, patch), PatchRoad::Tables),
@@ -1736,7 +1739,11 @@ mod tests {
                 EncoderDtype::Float32,
             ] {
                 let label = format!("patch {patch} height {height} {dtype}");
-                let planes = formula && dtype == EncoderDtype::BFloat16 && (8..16).contains(&patch);
+                let planes = match dtype {
+                    EncoderDtype::BFloat16 => formula && (8..16).contains(&patch),
+                    EncoderDtype::Float32 => f32_formula && (8..16).contains(&patch),
+                    _ => false,
+                };
                 let before = split_counts();
                 let wire = execution::on_caller(|| preprocess_wire(params, &[&image], None, dtype))
                     .unwrap()
@@ -1860,6 +1867,109 @@ mod tests {
                 wire == by_tables.as_flattened(),
                 "{label}: the request's wire"
             );
+        }
+    }
+
+    /// Pins `float32` formula road selection, dirty-buffer parity, and zero-sided errors.
+    #[test]
+    fn float32_wire_formula_matches_tables_across_roads_edges_and_dirty_buffers() {
+        let clip_mean = [0.48145466, 0.4578275, 0.40821073];
+        let clip_std = [0.26862954, 0.26130258, 0.27577711];
+        let clip_levels =
+            normalized_levels(&clip_mean, &clip_std).map(|ch| ch.map(f32::to_le_bytes));
+        assert!(F32PatchFormula::reproducing(&clip_mean, &clip_std, &clip_levels).is_none());
+
+        for patch in [1usize, 7, 8, 14, 15, 16, 17] {
+            let params = params_with_patch(patch);
+            let levels =
+                normalized_levels(&params.mean, &params.std).map(|ch| ch.map(f32::to_le_bytes));
+            let road = PatchRoadF32::of(
+                F32PatchFormula::reproducing(&params.mean, &params.std, &levels),
+                patch,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                if (8..16).contains(&patch) {
+                    assert!(matches!(road, PatchRoadF32::Planes(_)), "patch={patch}");
+                } else {
+                    assert!(matches!(road, PatchRoadF32::Gathered(_)), "patch={patch}");
+                }
+            }
+            for (w, h) in [
+                (1usize, 1usize),
+                (1, 30),
+                (30, 1),
+                (patch, patch),
+                (patch.saturating_sub(1).max(1), patch),
+                (patch, patch.saturating_sub(1).max(1)),
+                (patch + 1, patch + 1),
+                (2 * patch + 5, 2 * patch + 3),
+            ] {
+                let gw = w.div_ceil(patch);
+                let gh = h.div_ceil(patch);
+                let layout = PatchGrid {
+                    image: (w, h),
+                    grid: (gw, gh),
+                    patch,
+                };
+                let rgb = generated_bytes(w * h * 3, (patch * 101 + w * 7 + h) as u32);
+                let elems = gw * gh * 3 * patch * patch;
+                let mut got = vec![0xA5u8; elems * 4];
+                write_image_float32_wire(&mut got, &rgb, &layout, &road, &levels);
+                let mut want = vec![[0xA5u8; 4]; elems];
+                write_wire_patches(&rgb, (w, h), (gw, gh), patch, &levels, &mut want);
+                assert_eq!(
+                    got,
+                    want.as_flattened(),
+                    "dirty 0xA5 f32 wire mismatch patch={patch} {w}x{h}"
+                );
+            }
+        }
+
+        // Mixed-size batches (1, 2, 10) and zero-sided refusals match `preprocess`.
+        let p14 = params_with_patch(14);
+        let imgs: Vec<DynamicImage> = [
+            (1u32, 1u32),
+            (1, 29),
+            (29, 1),
+            (14, 14),
+            (15, 13),
+            (28, 28),
+            (37, 29),
+            (56, 42),
+            (63, 19),
+            (80, 50),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (w, h))| {
+            DynamicImage::ImageRgb8(
+                RgbImage::from_raw(w, h, generated_bytes((w * h * 3) as usize, i as u32 + 3))
+                    .unwrap(),
+            )
+        })
+        .collect();
+        for count in [1usize, 2, 10] {
+            let refs: Vec<&DynamicImage> = imgs[..count].iter().collect();
+            let got = preprocess_wire(p14, &refs, None, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let want = preprocess(p14, &refs, None)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            assert_eq!(got, want, "mixed batch count={count}");
+        }
+        for (w, h) in [(0u32, 0u32), (0, 14), (14, 0)] {
+            let empty = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            let wire_err = preprocess_wire(p14, &[&empty], None, EncoderDtype::Float32)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            let ref_err = preprocess(p14, &[&empty], None).unwrap_err().to_string();
+            assert_eq!(wire_err, ref_err, "zero-sided {w}x{h}");
         }
     }
 }
