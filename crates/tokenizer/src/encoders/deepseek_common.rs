@@ -784,13 +784,7 @@ const PROMPT_TOOLS_TEMPLATE_BYTES: usize = 1536;
 fn json_byte_estimate(value: &Value) -> usize {
     match value {
         Value::Null => 4,
-        Value::Bool(b) => {
-            if *b {
-                4
-            } else {
-                5
-            }
-        }
+        Value::Bool(b) => 4 + usize::from(!*b),
         Value::Number(_) => 8,
         Value::String(s) => s.len().saturating_add(2),
         Value::Array(items) => items.iter().fold(2usize, |acc, item| {
@@ -815,60 +809,65 @@ pub(super) fn prompt_capacity(
 ) -> usize {
     let mut raw_bytes = 0usize;
     let mut has_tools = request_tools.is_some_and(|tools| !tools.is_empty());
-    for msg in messages {
+    for map in messages.iter().filter_map(Value::as_object) {
+        let (mut content, mut blocks, mut role, mut resp_fmt) = (None, None, "", None);
+        // Walk each message's map once instead of probing absent keys via BTreeMap::get.
+        for (key, value) in map {
+            match (key.as_str(), value) {
+                ("content", v) => content = Some(v),
+                ("content_blocks", Value::Array(arr)) if !arr.is_empty() => blocks = Some(arr),
+                ("reasoning_content", Value::String(r)) if thinking => {
+                    raw_bytes = raw_bytes.saturating_add(r.len());
+                }
+                ("tool_calls", Value::Array(tcs)) => {
+                    for tc in tcs {
+                        raw_bytes = raw_bytes
+                            .saturating_add(json_byte_estimate(tc))
+                            .saturating_add(96);
+                    }
+                }
+                ("tools", Value::Array(tools)) if !tools.is_empty() => {
+                    has_tools = true;
+                    for tool in tools {
+                        raw_bytes = raw_bytes.saturating_add(json_byte_estimate(tool));
+                    }
+                }
+                ("role", Value::String(r)) => role = r.as_str(),
+                ("response_format", v) => resp_fmt = Some(v),
+                _ => {}
+            }
+        }
         // V4.1 renders non-empty `content_blocks` instead of `content`; V3.2 ignores blocks.
-        match msg
-            .get("content_blocks")
-            .and_then(Value::as_array)
-            .filter(|blocks| !blocks.is_empty())
-        {
-            Some(blocks) => {
-                for (index, block) in blocks.iter().enumerate() {
-                    let sep = if index > 0 { 2 } else { 0 };
-                    let block_bytes = match text(block, "type") {
-                        "text" => text(block, "text").len(),
-                        "tool_result" => block
-                            .get("content")
-                            .map_or(0, json_byte_estimate)
-                            .saturating_add(28),
-                        other => other.len().saturating_add(16),
-                    };
-                    raw_bytes = raw_bytes.saturating_add(sep).saturating_add(block_bytes);
+        if let Some(blocks) = blocks {
+            for (index, block) in blocks.iter().enumerate() {
+                let sep = if index > 0 { 2 } else { 0 };
+                let (mut kind, mut txt_len, mut tool_body) = ("", 0usize, None);
+                for (bk, bv) in block.as_object().into_iter().flatten() {
+                    match (bk.as_str(), bv) {
+                        ("type", Value::String(s)) => kind = s.as_str(),
+                        ("text", Value::String(s)) => txt_len = s.len(),
+                        ("content", v) => tool_body = Some(v),
+                        _ => {}
+                    }
                 }
+                let block_bytes = match kind {
+                    "text" => txt_len,
+                    "tool_result" => tool_body.map_or(0, json_byte_estimate).saturating_add(28),
+                    other => other.len().saturating_add(16),
+                };
+                raw_bytes = raw_bytes.saturating_add(sep).saturating_add(block_bytes);
             }
-            None => match msg.get("content") {
-                Some(Value::String(s)) => raw_bytes = raw_bytes.saturating_add(s.len()),
-                Some(other) => raw_bytes = raw_bytes.saturating_add(json_byte_estimate(other)),
-                None => {}
-            },
+        } else if let Some(content) = content {
+            raw_bytes = raw_bytes.saturating_add(match content {
+                Value::String(s) => s.len(),
+                other => json_byte_estimate(other),
+            });
         }
-        // Neither renderer emits reasoning outside thinking mode.
-        if thinking {
-            if let Some(Value::String(r)) = msg.get("reasoning_content") {
-                raw_bytes = raw_bytes.saturating_add(r.len());
-            }
-        }
-        if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
-            for tc in tcs {
-                raw_bytes = raw_bytes
-                    .saturating_add(json_byte_estimate(tc))
-                    .saturating_add(96);
-            }
-        }
-        if let Some(Value::Array(tools)) = msg.get("tools") {
-            if !tools.is_empty() {
-                has_tools = true;
-                for tool in tools {
-                    raw_bytes = raw_bytes.saturating_add(json_byte_estimate(tool));
-                }
-            }
-        }
-        let role = text(msg, "role");
         if role == "developer" {
             raw_bytes = raw_bytes.saturating_add(32);
         }
         if matches!(role, "system" | "developer") {
-            if let Some(schema) = msg.get("response_format").filter(|v| truthy(v)) {
+            if let Some(schema) = resp_fmt.filter(|v| truthy(v)) {
                 raw_bytes = raw_bytes
                     .saturating_add(RESPONSE_FORMAT_HEADER.len())
                     .saturating_add(json_byte_estimate(schema));
@@ -880,16 +879,17 @@ pub(super) fn prompt_capacity(
             raw_bytes = raw_bytes.saturating_add(json_byte_estimate(tool));
         }
     }
+    let tools_bytes = if has_tools {
+        PROMPT_TOOLS_TEMPLATE_BYTES
+    } else {
+        0
+    };
     let framing = messages
         .len()
         .saturating_mul(PROMPT_TURN_SLACK)
         .saturating_add(if add_bos { BOS.len() } else { 0 })
         .saturating_add(if thinking { 144 } else { 0 })
-        .saturating_add(if has_tools {
-            PROMPT_TOOLS_TEMPLATE_BYTES
-        } else {
-            0
-        });
+        .saturating_add(tools_bytes);
     let upper = raw_bytes
         .saturating_add(raw_bytes / 4)
         .saturating_add(PROMPT_RESERVE_SLACK)
