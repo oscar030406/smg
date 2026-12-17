@@ -862,7 +862,11 @@ pub(super) fn prompt_capacity(
                 }
             }
         }
-        if matches!(text(msg, "role"), "system" | "developer") {
+        let role = text(msg, "role");
+        if role == "developer" {
+            raw_bytes = raw_bytes.saturating_add(32);
+        }
+        if matches!(role, "system" | "developer") {
             if let Some(schema) = msg.get("response_format").filter(|v| truthy(v)) {
                 raw_bytes = raw_bytes
                     .saturating_add(RESPONSE_FORMAT_HEADER.len())
