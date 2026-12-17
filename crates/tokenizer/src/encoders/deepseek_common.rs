@@ -428,6 +428,26 @@ pub(super) fn drop_thinking_messages(
     messages
 }
 
+/// Whether [`drop_thinking_messages`] would remove or edit any entry of `messages`.
+pub(super) fn drop_thinking_would_change(
+    messages: &[Value],
+    last_user_idx: Option<usize>,
+    kept_roles: &[&str],
+) -> bool {
+    messages.iter().enumerate().any(|(at, msg)| {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if kept_roles.contains(&role) || at_or_after_last_user(at, last_user_idx) {
+            return false;
+        }
+        if role == "assistant" {
+            msg.as_object()
+                .is_some_and(|obj| obj.contains_key("reasoning_content"))
+        } else {
+            true
+        }
+    })
+}
+
 /// Encode a single tool call's `arguments` value into `<DSML_TOKEN><parameter>`
 /// blocks, mirroring the reference `encode_arguments_to_dsml` (HF
 /// `encoding.py`, identical in the engine's port).
@@ -736,6 +756,106 @@ pub(super) fn object_arguments_render_one_parameter_per_key_through<F, E>(
     ] {
         assert!(out.contains(&line), "{line} is not in {out}");
     }
+}
+
+/// Hard cap on preallocated prompt capacity in bytes.
+pub(super) const MAX_PROMPT_PREALLOC: usize = 16 * 1024 * 1024;
+/// Fixed framing budget added above input bytes when clamping preallocation.
+pub(super) const PROMPT_RESERVE_SLACK: usize = 4096;
+/// Per-turn framing budget for role and transition control tokens.
+const PROMPT_TURN_SLACK: usize = 72;
+/// Fixed template text added when tool declarations are rendered.
+const PROMPT_TOOLS_TEMPLATE_BYTES: usize = 1536;
+
+/// Estimates rendered JSON byte length without allocating.
+fn json_byte_estimate(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 8,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(json_byte_estimate(item))
+                .saturating_add(2)
+        }),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(json_byte_estimate(v))
+                .saturating_add(5)
+        }),
+    }
+}
+
+/// Estimates initial `String` capacity for a DeepSeek prompt within a fixed bound.
+/// Bounded by `min(raw + raw / 4 + PROMPT_RESERVE_SLACK, MAX_PROMPT_PREALLOC)`.
+pub(super) fn prompt_capacity(
+    messages: &[Value],
+    request_tools: Option<&[Value]>,
+    add_bos: bool,
+    thinking: bool,
+) -> usize {
+    let mut raw_bytes = 0usize;
+    let mut has_tools = request_tools.is_some_and(|tools| !tools.is_empty());
+    for msg in messages {
+        if let Some(content) = msg.get("content") {
+            match content {
+                Value::String(s) => raw_bytes = raw_bytes.saturating_add(s.len()),
+                other => raw_bytes = raw_bytes.saturating_add(json_byte_estimate(other)),
+            }
+        }
+        if let Some(Value::Array(blocks)) = msg.get("content_blocks") {
+            // Only count content_blocks when string content did not already account for them.
+            if !matches!(msg.get("content"), Some(Value::String(s)) if !s.is_empty()) {
+                for block in blocks {
+                    raw_bytes = raw_bytes.saturating_add(json_byte_estimate(block));
+                }
+            }
+        }
+        if let Some(Value::String(r)) = msg.get("reasoning_content") {
+            raw_bytes = raw_bytes.saturating_add(r.len());
+        }
+        if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
+            for tc in tcs {
+                raw_bytes = raw_bytes
+                    .saturating_add(json_byte_estimate(tc))
+                    .saturating_add(96);
+            }
+        }
+        if let Some(Value::Array(tools)) = msg.get("tools") {
+            if !tools.is_empty() {
+                has_tools = true;
+                for tool in tools {
+                    raw_bytes = raw_bytes.saturating_add(json_byte_estimate(tool));
+                }
+            }
+        }
+    }
+    if let Some(tools) = request_tools {
+        for tool in tools {
+            raw_bytes = raw_bytes.saturating_add(json_byte_estimate(tool));
+        }
+    }
+    let framing = messages
+        .len()
+        .saturating_mul(PROMPT_TURN_SLACK)
+        .saturating_add(if add_bos { BOS.len() } else { 0 })
+        .saturating_add(if thinking { 144 } else { 0 })
+        .saturating_add(if has_tools {
+            PROMPT_TOOLS_TEMPLATE_BYTES
+        } else {
+            0
+        });
+    let upper = raw_bytes
+        .saturating_add(raw_bytes / 4)
+        .saturating_add(PROMPT_RESERVE_SLACK)
+        .min(MAX_PROMPT_PREALLOC);
+    raw_bytes.saturating_add(framing).min(upper)
 }
 
 #[cfg(test)]
@@ -1112,5 +1232,78 @@ mod tests {
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[1]["content"].as_str().map(str::as_ptr), answer);
         assert_eq!(kept[1].get("reasoning_content"), None);
+    }
+
+    /// Verifies `prompt_capacity` covers DeepSeek V3.2 and V4.1 rendered prompts
+    /// without a second growth and stays within the preallocation bound.
+    #[test]
+    fn prompt_capacity_covers_outputs_and_respects_bound() {
+        use super::super::{deepseek_v32, deepseek_v41};
+
+        // Short turn, 20 alternating turns, and 100 KB single turn.
+        let mut turns20 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
+        for i in 0..19 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            turns20.push(json!({ "role": role, "content": "m".repeat(300) }));
+        }
+        let big = vec![json!({ "role": "user", "content": "x".repeat(102_400) })];
+        let short = vec![json!({ "role": "user", "content": "Hello" })];
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "search",
+                "description": "Search records.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "q": { "type": "string", "description": "query text" } },
+                    "required": ["q"]
+                }
+            }
+        })];
+
+        let p32 = deepseek_v32::EncodeParams::default();
+        for msgs in [&short, &turns20, &big] {
+            let cap = prompt_capacity(msgs, None, p32.add_default_bos_token, false);
+            let out = deepseek_v32::render_messages(msgs, deepseek_v32::ThinkingMode::Chat, &p32)
+                .unwrap();
+            assert!(
+                out.len() <= cap,
+                "v32 prompt grew past estimate: len={} cap={cap}",
+                out.len()
+            );
+            assert_eq!(out.capacity(), cap, "v32 prompt reallocated");
+        }
+
+        let p41 = deepseek_v41::EncodeParams::default();
+        for (msgs, req_tools) in [
+            (&short, None),
+            (&turns20, None),
+            (&turns20, Some(tools.as_slice())),
+            (&big, None),
+        ] {
+            let cap = prompt_capacity(msgs, req_tools, p41.add_default_bos_token, true);
+            let out = deepseek_v41::render_messages(
+                msgs.clone(),
+                req_tools,
+                deepseek_v41::ThinkingMode::Thinking,
+                &p41,
+            )
+            .unwrap();
+            assert!(
+                out.len() <= cap,
+                "v41 prompt grew past estimate: len={} cap={cap}",
+                out.len()
+            );
+            assert_eq!(out.capacity(), cap, "v41 prompt reallocated");
+        }
+
+        // Bound check: 100 KB turn must not reserve megabytes; 20 MiB input caps at MAX.
+        let cap_100k = prompt_capacity(&big, None, true, true);
+        assert!(cap_100k <= 102_400 + 102_400 / 4 + PROMPT_RESERVE_SLACK);
+        let huge = vec![json!({ "role": "user", "content": "x".repeat(20 * 1024 * 1024) })];
+        assert_eq!(
+            prompt_capacity(&huge, None, true, true),
+            MAX_PROMPT_PREALLOC
+        );
     }
 }
