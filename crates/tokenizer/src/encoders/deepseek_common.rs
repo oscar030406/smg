@@ -823,16 +823,17 @@ pub(super) fn prompt_capacity(
             .filter(|blocks| !blocks.is_empty())
         {
             Some(blocks) => {
-                for block in blocks {
+                for (index, block) in blocks.iter().enumerate() {
+                    let sep = if index > 0 { 2 } else { 0 };
                     let block_bytes = match text(block, "type") {
-                        "text" => text(block, "text").len().saturating_add(2),
+                        "text" => text(block, "text").len(),
                         "tool_result" => block
                             .get("content")
                             .map_or(0, json_byte_estimate)
-                            .saturating_add(30),
-                        other => other.len().saturating_add(18),
+                            .saturating_add(28),
+                        other => other.len().saturating_add(16),
                     };
-                    raw_bytes = raw_bytes.saturating_add(block_bytes);
+                    raw_bytes = raw_bytes.saturating_add(sep).saturating_add(block_bytes);
                 }
             }
             None => match msg.get("content") {
