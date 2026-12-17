@@ -329,7 +329,7 @@ fn blocks_text(blocks: &[Value]) -> String {
 /// becomes a text block holding the placeholder and one without is refused,
 /// a tool result's list content is walked the same way, and a text block may
 /// not carry the placeholder; any other block stays as it is, for
-/// `render_content_block` to mark.
+/// `push_content_block` to mark.
 fn process_content_blocks(role: &str, blocks: &[Value]) -> Result<Vec<Value>, DsEncodingError> {
     blocks
         .iter()
@@ -551,7 +551,8 @@ fn render_user(turn: &Turn<'_>, prompt: &mut String) {
     }
 }
 
-/// Appends one content block directly to `prompt` without intermediate strings.
+/// Appends one content block to `prompt`: its text, a tool result in its
+/// tags, or an `[Unsupported ...]` marker, as the reference renders them.
 fn push_content_block(prompt: &mut String, block: &Value) {
     match text(block, "type") {
         "text" => prompt.push_str(text(block, "text")),
