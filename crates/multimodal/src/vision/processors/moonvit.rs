@@ -18,7 +18,7 @@
 //! over a background before patchify — see [`MoonVitParams`] and the
 //! `transparent_bg` argument to [`preprocess`].
 
-use std::{borrow::Cow, cell::Cell, collections::TryReserveError, iter::repeat_n};
+use std::{borrow::Cow, cell::Cell, collections::TryReserveError, iter::repeat_n, sync::OnceLock};
 
 use image::{DynamicImage, GenericImageView};
 
@@ -575,12 +575,18 @@ pub(crate) fn preprocess_wire(
     images: &[&DynamicImage],
     transparent_bg: Option<TransparentBg>,
     dtype: EncoderDtype,
+    f32_road: &MoonVitF32Road,
 ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
     let on_wire: fn([[f32; 256]; 3]) -> WireLevels = match dtype {
         EncoderDtype::BFloat16 => on_wire::<BFLOAT16>,
         EncoderDtype::Float16 => on_wire::<FLOAT16>,
         EncoderDtype::Float32 => {
-            return Some(preprocess_float32_wire(params, images, transparent_bg));
+            return Some(preprocess_float32_wire(
+                params,
+                images,
+                transparent_bg,
+                f32_road,
+            ));
         }
         EncoderDtype::Uint8 => return None,
     };
@@ -656,20 +662,43 @@ fn write_image_wire(
     }
 }
 
-/// Road selected once per request for a `float32` patch wire.
+/// Road selected once per processor for a `float32` patch wire.
+#[derive(Debug)]
 enum PatchRoadF32 {
     Planes(F32PatchFormula),
     Gathered(F32PatchFormula),
     Tables,
 }
 
-impl PatchRoadF32 {
-    fn of(formula: Option<F32PatchFormula>, patch: usize) -> Self {
-        match formula {
-            Some(f) if splits_short_rows(patch) && patch <= PLANES_PATCH_MAX => Self::Planes(f),
-            Some(f) => Self::Gathered(f),
-            None => Self::Tables,
-        }
+type F32Levels = [[[u8; 4]; 256]; 3];
+
+/// Lazy per-processor cache of `float32` wire road and level table; cloning resets.
+#[derive(Debug, Default)]
+pub(crate) struct MoonVitF32Road(OnceLock<(PatchRoadF32, F32Levels)>);
+
+impl Clone for MoonVitF32Road {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl MoonVitF32Road {
+    fn get_or_init(&self, params: &MoonVitParams) -> &(PatchRoadF32, F32Levels) {
+        self.0.get_or_init(|| {
+            #[cfg(test)]
+            tests::F32_PROOF_CALLS.with(|c| c.set(c.get() + 1));
+            let lv = normalized_levels(&params.mean, &params.std).map(|c| c.map(f32::to_le_bytes));
+            let (p, f) = (
+                params.patch_size,
+                F32PatchFormula::reproducing(&params.mean, &params.std, &lv),
+            );
+            let road = match f {
+                Some(f) if splits_short_rows(p) && p <= PLANES_PATCH_MAX => PatchRoadF32::Planes(f),
+                Some(f) => PatchRoadF32::Gathered(f),
+                None => PatchRoadF32::Tables,
+            };
+            (road, lv)
+        })
     }
 }
 
@@ -748,47 +777,19 @@ fn write_patch_planes_f32(
     }
 }
 
-/// Writes one image's `float32` patches via `road`, falling back to `levels`.
-#[inline]
-fn write_image_float32_wire(
-    cells: &mut [u8],
-    rgb: &[u8],
-    layout: &PatchGrid,
-    road: &PatchRoadF32,
-    levels: &[[[u8; 4]; 256]; 3],
-) {
-    match road {
-        PatchRoadF32::Planes(formula) if layout.image.1 >= layout.patch => {
-            let pad = [0, 1, 2].map(|ch| levels[ch][0]);
-            write_patch_planes_f32(cells, rgb, layout, formula, pad);
-        }
-        PatchRoadF32::Planes(formula) | PatchRoadF32::Gathered(formula) => {
-            formula.write_patches(cells, rgb, layout);
-        }
-        PatchRoadF32::Tables => {
-            let (cells, _) = cells.as_chunks_mut::<4>();
-            write_wire_patches(rgb, layout.image, layout.grid, layout.patch, levels, cells);
-        }
-    }
-}
-
 /// The pipeline of [`preprocess`] written once as a `float32` wire into a
 /// buffer of the pool: a byte maps through its channel's table to the four
 /// bytes of the level the float tensor holds for it, so neither that tensor
-/// nor its copy into bytes is made.
+/// nor the pass that writes it is made.
 fn preprocess_float32_wire(
     params: MoonVitParams,
     images: &[&DynamicImage],
     transparent_bg: Option<TransparentBg>,
+    f32_road: &MoonVitF32Road,
 ) -> Result<PreprocessedEncoderInputs, TransformError> {
-    let levels =
-        normalized_levels(&params.mean, &params.std).map(|channel| channel.map(f32::to_le_bytes));
+    let (road, levels) = f32_road.get_or_init(&params);
     let norm = wire_norm(&params);
     let patch = params.patch_size;
-    let road = PatchRoadF32::of(
-        F32PatchFormula::reproducing(&params.mean, &params.std, &levels),
-        patch,
-    );
     let written = Cell::new(0);
     batch(
         params,
@@ -805,7 +806,18 @@ fn preprocess_float32_wire(
                 grid,
                 patch,
             };
-            write_image_float32_wire(cells, rgb, &layout, &road, &levels);
+            match road {
+                PatchRoadF32::Planes(f) if size.1 >= patch => {
+                    write_patch_planes_f32(cells, rgb, &layout, f, [0, 1, 2].map(|c| levels[c][0]));
+                }
+                PatchRoadF32::Planes(f) | PatchRoadF32::Gathered(f) => {
+                    f.write_patches(cells, rgb, &layout);
+                }
+                PatchRoadF32::Tables => {
+                    let (cells, _) = cells.as_chunks_mut::<4>();
+                    write_wire_patches(rgb, size, grid, patch, levels, cells);
+                }
+            }
             written.set(written.get() + elements);
         },
         |wire, total_patches| {
@@ -926,6 +938,21 @@ mod tests {
 
     use super::*;
     use crate::test_support::hex;
+
+    fn preprocess_wire(
+        params: MoonVitParams,
+        images: &[&DynamicImage],
+        transparent_bg: Option<TransparentBg>,
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        super::preprocess_wire(
+            params,
+            images,
+            transparent_bg,
+            dtype,
+            &MoonVitF32Road::default(),
+        )
+    }
 
     /// The reference's three steps, each stored as `f32`.
     fn reference_level(level: u8, mean: f64, std: f64) -> f32 {
@@ -1881,12 +1908,8 @@ mod tests {
 
         for patch in [1usize, 7, 8, 14, 15, 16, 17] {
             let params = params_with_patch(patch);
-            let levels =
-                normalized_levels(&params.mean, &params.std).map(|ch| ch.map(f32::to_le_bytes));
-            let road = PatchRoadF32::of(
-                F32PatchFormula::reproducing(&params.mean, &params.std, &levels),
-                patch,
-            );
+            let cache = MoonVitF32Road::default();
+            let (road, levels) = cache.get_or_init(&params);
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("avx2") {
                 if (8..16).contains(&patch) {
@@ -1915,9 +1938,32 @@ mod tests {
                 let rgb = generated_bytes(w * h * 3, (patch * 101 + w * 7 + h) as u32);
                 let elems = gw * gh * 3 * patch * patch;
                 let mut got = vec![0xA5u8; elems * 4];
-                write_image_float32_wire(&mut got, &rgb, &layout, &road, &levels);
+                match road {
+                    PatchRoadF32::Planes(f) if h >= patch => {
+                        write_patch_planes_f32(
+                            &mut got,
+                            &rgb,
+                            &layout,
+                            f,
+                            [0, 1, 2].map(|c| levels[c][0]),
+                        );
+                    }
+                    PatchRoadF32::Planes(f) | PatchRoadF32::Gathered(f) => {
+                        f.write_patches(&mut got, &rgb, &layout);
+                    }
+                    PatchRoadF32::Tables => {
+                        write_wire_patches(
+                            &rgb,
+                            (w, h),
+                            (gw, gh),
+                            patch,
+                            levels,
+                            got.as_chunks_mut::<4>().0,
+                        );
+                    }
+                }
                 let mut want = vec![[0xA5u8; 4]; elems];
-                write_wire_patches(&rgb, (w, h), (gw, gh), patch, &levels, &mut want);
+                write_wire_patches(&rgb, (w, h), (gw, gh), patch, levels, &mut want);
                 assert_eq!(
                     got,
                     want.as_flattened(),
@@ -1971,5 +2017,110 @@ mod tests {
             let ref_err = preprocess(p14, &[&empty], None).unwrap_err().to_string();
             assert_eq!(wire_err, ref_err, "zero-sided {w}x{h}");
         }
+    }
+
+    thread_local! {
+        /// Count of `F32PatchFormula::reproducing` proofs run on this thread.
+        pub(super) static F32_PROOF_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Pins that `float32` road proof runs once per processor across many requests
+    /// and that two processors with distinct configs alive at once keep separate roads.
+    #[test]
+    fn float32_road_proves_once_and_isolates_distinct_processor_configs() {
+        use crate::vision::{
+            processors::{KimiK25Processor, KimiK3Processor},
+            VisionPreProcessor,
+        };
+
+        let img = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(31, 29, generated_bytes(31 * 29 * 3, 19)).unwrap(),
+        );
+        let custom_cfg = PreProcessorConfig {
+            image_mean: Some(vec![0.481_454_66, 0.457_827_5, 0.408_210_73]),
+            image_std: Some(vec![0.268_629_54, 0.261_302_58, 0.275_777_11]),
+            ..Default::default()
+        };
+
+        let k25_def = KimiK25Processor::new();
+        let k25_cus = KimiK25Processor::from_preprocessor_config(&custom_cfg);
+        let k3_def = KimiK3Processor::new();
+        let k3_cus = KimiK3Processor::from_preprocessor_config(&custom_cfg);
+
+        // Non-float32 requests must not run the float32 proof.
+        let before = F32_PROOF_CALLS.get();
+        let _ = k25_def.preprocess_wire(&[&img], EncoderDtype::BFloat16);
+        let _ = k3_def.preprocess_wire(&[&img], EncoderDtype::Float16);
+        assert_eq!(F32_PROOF_CALLS.get() - before, 0);
+
+        let want_k25_def = k25_def
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k25_cus = k25_cus
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k3_def = k3_def
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let want_k3_cus = k3_cus
+            .preprocess(&[&img])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        assert_ne!(want_k25_def, want_k25_cus);
+
+        // Interleave 6 requests across all four processors: exactly 4 proofs total (1 each).
+        let before = F32_PROOF_CALLS.get();
+        for rep in 0..6 {
+            for (label, proc, want) in [
+                (
+                    "k25_def",
+                    &k25_def as &dyn VisionPreProcessor,
+                    &want_k25_def,
+                ),
+                (
+                    "k25_cus",
+                    &k25_cus as &dyn VisionPreProcessor,
+                    &want_k25_cus,
+                ),
+                ("k3_def", &k3_def as &dyn VisionPreProcessor, &want_k3_def),
+                ("k3_cus", &k3_cus as &dyn VisionPreProcessor, &want_k3_cus),
+            ] {
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert_eq!(&got, want, "{label} rep={rep}");
+            }
+        }
+        assert_eq!(
+            F32_PROOF_CALLS.get() - before,
+            4,
+            "must prove once per processor"
+        );
+
+        // Cloning a processor starts an empty cache and produces identical bytes.
+        let k25_clone = k25_def.clone();
+        let before_clone = F32_PROOF_CALLS.get();
+        for _ in 0..3 {
+            let got = k25_clone
+                .preprocess_wire(&[&img], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap();
+            assert_eq!(got, want_k25_def);
+        }
+        assert_eq!(F32_PROOF_CALLS.get() - before_clone, 1);
     }
 }

@@ -742,6 +742,7 @@ fn padded<const N: usize>(
 }
 
 /// Verified `f32` patch-wire formula using 4-byte broadcast arithmetic.
+#[derive(Debug)]
 pub(crate) struct F32PatchFormula {
     #[cfg(target_arch = "x86_64")]
     slope: [f32; 3],
@@ -759,18 +760,11 @@ impl F32PatchFormula {
         levels: &[[[u8; 4]; 256]; 3],
     ) -> Option<Self> {
         #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (mean, std, levels);
-            None
-        }
+        let _ = (mean, std, levels);
         #[cfg(target_arch = "x86_64")]
-        {
-            if !avx2::detected() {
-                return None;
-            }
-            let scale = 2.0_f64.powi(-30);
+        if avx2::detected() {
             let formula = Self {
-                slope: std::array::from_fn(|c| (scale / std[c]) as f32),
+                slope: std::array::from_fn(|c| (2.0_f64.powi(-30) / std[c]) as f32),
                 intercept: std::array::from_fn(|c| (-mean[c] / std[c]) as f32),
                 pad: std::array::from_fn(|c| levels[c][0]),
             };
@@ -779,8 +773,9 @@ impl F32PatchFormula {
                 formula.write_run(&mut out, &input, c);
                 out.as_chunks::<4>().0 == levels[c]
             });
-            ok.then_some(formula)
+            return ok.then_some(formula);
         }
+        None
     }
 
     /// Converts contiguous byte run `src` for `channel` into `f32` bytes.
@@ -2689,19 +2684,18 @@ mod avx2 {
 
     /// Gather-broadcast masks for sequential RGB pixels 0..8 and 8..16.
     const GATHER_BCAST: [[[[u8; 32]; 2]; 2]; 3] = {
-        let (mut masks, mut ch) = ([[[[0x80; 32]; 2]; 2]; 3], 0);
+        let (mut m, mut ch) = ([[[[0x80; 32]; 2]; 2]; 3], 0);
         while ch < 3 {
             let mut i = 0;
             while i < 32 {
-                let (lane, byte) = (i / 4, i % 4);
-                let (b_lo, b_hi) = (3 * lane + ch, 3 * (8 + lane) + ch);
-                masks[ch][0][b_lo / 16][4 * lane + byte] = (b_lo % 16) as u8;
-                masks[ch][1][(b_hi - 16) / 16][4 * lane + byte] = ((b_hi - 16) % 16) as u8;
+                let (lo, hi) = (3 * (i / 4) + ch, 3 * (8 + i / 4) + ch);
+                m[ch][0][lo / 16][i] = (lo % 16) as u8;
+                m[ch][1][(hi - 16) / 16][i] = ((hi - 16) % 16) as u8;
                 i += 1;
             }
             ch += 1;
         }
-        masks
+        m
     };
 
     /// Copies `dst.len()` (`<= 64`) leading bytes from `src` inline.
@@ -2717,25 +2711,19 @@ mod avx2 {
     }
 
     macro_rules! f32_bcast_8 {
-        ($u:expr, $one:expr, $s:expr, $i:expr, $op:ident) => {
-            bytemuck::must_cast::<__m256, [u8; 32]>($op!(
-                _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32::<2>($u), $one)),
-                $s,
-                $i
-            ))
-        };
+        ($u:expr, $one:expr, $s:expr, $i:expr, $op:ident) => {{
+            let f = _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32::<2>($u), $one));
+            bytemuck::must_cast::<__m256, [u8; 32]>($op!(f, $s, $i))
+        }};
     }
 
     macro_rules! write_f32_broadcast_run_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $op:ident) => {{
             let n = $src.len().min($dst.len() / 4);
             let (src, dst) = (&$src[..n], &mut $dst[..n * 4]);
-            let (sl, ic, one) = (
-                _mm256_set1_ps($slope),
-                _mm256_set1_ps($intercept),
-                _mm256_set1_epi32(1),
-            );
-            let [lo_m, hi_m]: [__m256i; 2] = bytemuck::must_cast(BCAST_RUN);
+            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            let (one, [lo_m, hi_m]): (_, [__m256i; 2]) =
+                (_mm256_set1_epi32(1), bytemuck::must_cast(BCAST_RUN));
             macro_rules! run16 {
                 ($c:expr) => {{
                     let c: __m128i = bytemuck::must_cast($c);
@@ -2763,40 +2751,22 @@ mod avx2 {
 
     macro_rules! write_f32_broadcast_patches_body {
         ($dst:expr, $rgb:expr, $layout:expr, $pad:expr, $slope:expr, $intercept:expr, $op:ident) => {{
-            let (slope, intercept, one) = (
-                $slope.map(|v| _mm256_set1_ps(v)),
-                $intercept.map(|v| _mm256_set1_ps(v)),
-                _mm256_set1_epi32(1),
-            );
+            let slope = $slope.map(|v| _mm256_set1_ps(v));
+            let (intercept, one) = ($intercept.map(|v| _mm256_set1_ps(v)), _mm256_set1_epi32(1));
             macro_rules! patch16 {
                 ($px:expr) => {{
-                    let [t0, t1, t2]: [__m128i; 3] = bytemuck::must_cast($px);
-                    let (aa, bb, cc) = (
-                        _mm256_set_m128i(t0, t0),
-                        _mm256_set_m128i(t1, t1),
-                        _mm256_set_m128i(t2, t2),
-                    );
+                    let t: [__m128i; 3] = bytemuck::must_cast($px);
+                    let [aa, bb, cc] = t.map(|v| _mm256_set_m128i(v, v));
                     macro_rules! ch_out {
                         ($ch:expr) => {{
+                            let m = GATHER_BCAST[$ch];
                             let u0 = _mm256_or_si256(
-                                _mm256_shuffle_epi8(
-                                    aa,
-                                    bytemuck::must_cast(GATHER_BCAST[$ch][0][0]),
-                                ),
-                                _mm256_shuffle_epi8(
-                                    bb,
-                                    bytemuck::must_cast(GATHER_BCAST[$ch][0][1]),
-                                ),
+                                _mm256_shuffle_epi8(aa, bytemuck::must_cast(m[0][0])),
+                                _mm256_shuffle_epi8(bb, bytemuck::must_cast(m[0][1])),
                             );
                             let u1 = _mm256_or_si256(
-                                _mm256_shuffle_epi8(
-                                    bb,
-                                    bytemuck::must_cast(GATHER_BCAST[$ch][1][0]),
-                                ),
-                                _mm256_shuffle_epi8(
-                                    cc,
-                                    bytemuck::must_cast(GATHER_BCAST[$ch][1][1]),
-                                ),
+                                _mm256_shuffle_epi8(bb, bytemuck::must_cast(m[1][0])),
+                                _mm256_shuffle_epi8(cc, bytemuck::must_cast(m[1][1])),
                             );
                             bytemuck::must_cast::<[[u8; 32]; 2], [u8; 64]>([
                                 f32_bcast_8!(u0, one, slope[$ch], intercept[$ch], $op),
@@ -2807,13 +2777,10 @@ mod avx2 {
                     [ch_out!(0), ch_out!(1), ch_out!(2)]
                 }};
             }
-            $layout.rows($dst, $rgb, $pad, |[red, green, blue], pixels| {
-                let ((rs, rt), (gs, gt), (bs, bt)) = (
-                    red.as_chunks_mut::<64>(),
-                    green.as_chunks_mut::<64>(),
-                    blue.as_chunks_mut::<64>(),
-                );
-                let mut rest = pixels;
+            $layout.rows($dst, $rgb, $pad, |[red, green, blue], mut rest| {
+                let (rs, rt) = red.as_chunks_mut::<64>();
+                let (gs, gt) = green.as_chunks_mut::<64>();
+                let (bs, bt) = blue.as_chunks_mut::<64>();
                 for ((r, g), b) in rs.iter_mut().zip(gs).zip(bs) {
                     let Some((win, after)) = rest.split_first_chunk::<48>() else {
                         return;
