@@ -26,7 +26,7 @@ use super::glm53_flash::splits_short_rows;
 use crate::{
     buffer_pool,
     encoder_inputs::{f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{PatchGrid, WireWriter},
+    pixel_convert::{F32PatchFormula, PatchGrid, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::{ModelSpecificValue, PreprocessedEncoderInputs},
@@ -656,6 +656,122 @@ fn write_image_wire(
     }
 }
 
+/// Road selected once per request for a `float32` patch wire.
+enum PatchRoadF32 {
+    Planes(F32PatchFormula),
+    Gathered(F32PatchFormula),
+    Tables,
+}
+
+impl PatchRoadF32 {
+    fn of(formula: Option<F32PatchFormula>, patch: usize) -> Self {
+        match formula {
+            Some(f) if splits_short_rows(patch) && patch <= PLANES_PATCH_MAX => Self::Planes(f),
+            Some(f) => Self::Gathered(f),
+            None => Self::Tables,
+        }
+    }
+}
+
+/// Writes full patch rows via short-row stack planes and lower rows gathered.
+#[inline(never)]
+fn write_patch_planes_f32(
+    dst: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    formula: &F32PatchFormula,
+    pad: [[u8; 4]; 3],
+) {
+    let ((image_w, image_h), (grid_w, grid_h), patch) = (layout.image, layout.grid, layout.patch);
+    debug_assert!(splits_short_rows(patch) && patch <= PLANES_PATCH_MAX);
+    debug_assert_eq!(dst.len(), grid_w * grid_h * 3 * patch * patch * 4);
+    let (plane, full) = (patch * patch, (image_h / patch).min(grid_h));
+    let mut scratch = [0u8; 3 * PLANES_PATCH_MAX * PLANES_PATCH_MAX + PLANE_STEP - 1];
+    let (splitter, run) = (RgbSplitter::detect(), plane.next_multiple_of(PLANE_STEP));
+    for (index, (row, col)) in (0..full)
+        .flat_map(|r| (0..grid_w).map(move |c| (r, c)))
+        .enumerate()
+    {
+        let left = col * patch;
+        let inside = image_w.saturating_sub(left).min(patch);
+        if inside == 0 {
+            for (ch, p) in pad.into_iter().enumerate() {
+                let at = (3 * index + ch) * plane;
+                dst[4 * at..4 * (at + plane)].as_chunks_mut::<4>().0.fill(p);
+            }
+            continue;
+        }
+        if inside != patch {
+            scratch[..3 * plane].fill(0);
+        }
+        let (r, rest) = scratch[..3 * plane].split_at_mut(plane);
+        let (g, b) = rest.split_at_mut(plane);
+        let first = row * patch * image_w + left;
+        if inside == patch {
+            splitter.split_rows_short(&rgb[first * 3..], image_w, r, g, b, patch);
+        } else {
+            for py in 0..patch {
+                let (s, a) = ((first + py * image_w) * 3, py * patch);
+                splitter.split(
+                    &rgb[s..s + inside * 3],
+                    &mut r[a..a + inside],
+                    &mut g[a..a + inside],
+                    &mut b[a..a + inside],
+                );
+            }
+        }
+        for ch in 0..3 {
+            let at = (3 * index + ch) * plane;
+            let cells = if 4 * (at + run) <= dst.len() {
+                run
+            } else {
+                plane
+            };
+            formula.write_run(
+                &mut dst[4 * at..4 * (at + cells)],
+                &scratch[ch * plane..ch * plane + cells],
+                ch,
+            );
+        }
+    }
+    if full < grid_h {
+        let below = PatchGrid {
+            image: (image_w, image_h - full * patch),
+            grid: (grid_w, grid_h - full),
+            patch,
+        };
+        formula.write_patches(
+            &mut dst[4 * full * grid_w * 3 * plane..],
+            &rgb[full * patch * image_w * 3..],
+            &below,
+        );
+    }
+}
+
+/// Writes one image's `float32` patches via `road`, falling back to `levels`.
+#[inline]
+fn write_image_float32_wire(
+    cells: &mut [u8],
+    rgb: &[u8],
+    layout: &PatchGrid,
+    road: &PatchRoadF32,
+    levels: &[[[u8; 4]; 256]; 3],
+) {
+    match road {
+        PatchRoadF32::Planes(formula) if layout.image.1 >= layout.patch => {
+            let pad = [0, 1, 2].map(|ch| levels[ch][0]);
+            write_patch_planes_f32(cells, rgb, layout, formula, pad);
+        }
+        PatchRoadF32::Planes(formula) | PatchRoadF32::Gathered(formula) => {
+            formula.write_patches(cells, rgb, layout);
+        }
+        PatchRoadF32::Tables => {
+            let (cells, _) = cells.as_chunks_mut::<4>();
+            write_wire_patches(rgb, layout.image, layout.grid, layout.patch, levels, cells);
+        }
+    }
+}
+
 /// The pipeline of [`preprocess`] written once as a `float32` wire into a
 /// buffer of the pool: a byte maps through its channel's table to the four
 /// bytes of the level the float tensor holds for it, so neither that tensor
@@ -669,6 +785,10 @@ fn preprocess_float32_wire(
         normalized_levels(&params.mean, &params.std).map(|channel| channel.map(f32::to_le_bytes));
     let norm = wire_norm(&params);
     let patch = params.patch_size;
+    let road = PatchRoadF32::of(
+        F32PatchFormula::reproducing(&params.mean, &params.std, &levels),
+        patch,
+    );
     let written = Cell::new(0);
     batch(
         params,
@@ -679,8 +799,13 @@ fn preprocess_float32_wire(
         |elements| buffer_pool::try_take(elements.saturating_mul(4)).map_err(refused),
         |wire: &mut Vec<u8>, rgb, size, grid: (usize, usize)| {
             let elements = grid.0 * grid.1 * 3 * patch * patch;
-            let (cells, _) = wire[4 * written.get()..][..4 * elements].as_chunks_mut::<4>();
-            write_wire_patches(rgb, size, grid, patch, &levels, cells);
+            let cells = &mut wire[4 * written.get()..][..4 * elements];
+            let layout = PatchGrid {
+                image: size,
+                grid,
+                patch,
+            };
+            write_image_float32_wire(cells, rgb, &layout, &road, &levels);
             written.set(written.get() + elements);
         },
         |wire, total_patches| {

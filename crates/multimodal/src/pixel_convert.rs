@@ -657,11 +657,11 @@ impl PatchGrid {
     /// a count of either that overflows `usize` included.
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn rows(
+    fn rows<const N: usize>(
         &self,
         dst: &mut [u8],
         rgb: &[u8],
-        pad: [[u8; 2]; 3],
+        pad: [[u8; N]; 3],
         mut run: impl FnMut([&mut [u8]; 3], &[u8]),
     ) {
         let (image_w, image_h) = self.image;
@@ -675,7 +675,7 @@ impl PatchGrid {
         // pixel's offset is taken only on the image, below `rgb`'s.
         assert!(
             Some(rgb.len()) == self.image_bytes()
-                && Some(dst.len()) == self.cells().and_then(|cells| cells.checked_mul(2)),
+                && Some(dst.len()) == self.cells().and_then(|cells| cells.checked_mul(N)),
             "a patch grid over slices of other lengths than its layout's"
         );
         // No cells: a side of the grid or of a patch is zero.
@@ -684,7 +684,7 @@ impl PatchGrid {
         }
         // An image of no rows takes no pixel, whatever its width.
         let stride = image_w.saturating_mul(3).max(1);
-        let row_bytes = patch * 2;
+        let row_bytes = patch * N;
         let block_bytes = patch * row_bytes;
         let mut patches = dst.chunks_exact_mut(3 * block_bytes);
         for top in (0..grid_h).map(|row| row * patch) {
@@ -715,7 +715,7 @@ impl PatchGrid {
                     .zip(green.chunks_exact_mut(row_bytes))
                     .zip(blue.chunks_exact_mut(row_bytes));
                 for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
-                    run(padded([red, green, blue], inside * 2, pad), line);
+                    run(padded([red, green, blue], inside * N, pad), line);
                 }
             }
         }
@@ -728,13 +728,78 @@ impl PatchGrid {
 /// right edge.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn padded(mut blocks: [&mut [u8]; 3], len: usize, pad: [[u8; 2]; 3]) -> [&mut [u8]; 3] {
+fn padded<const N: usize>(
+    mut blocks: [&mut [u8]; 3],
+    len: usize,
+    pad: [[u8; N]; 3],
+) -> [&mut [u8]; 3] {
     for (block, pad) in blocks.iter_mut().zip(&pad) {
         let (kept, beyond) = std::mem::take(block).split_at_mut(len);
-        beyond.as_chunks_mut::<2>().0.fill(*pad);
+        beyond.as_chunks_mut::<N>().0.fill(*pad);
         *block = kept;
     }
     blocks
+}
+
+/// Verified `f32` patch-wire formula using 4-byte broadcast arithmetic.
+pub(crate) struct F32PatchFormula {
+    #[cfg(target_arch = "x86_64")]
+    slope: [f32; 3],
+    #[cfg(target_arch = "x86_64")]
+    intercept: [f32; 3],
+    #[cfg(target_arch = "x86_64")]
+    pad: [[u8; 4]; 3],
+}
+
+impl F32PatchFormula {
+    /// Builds a formula when every byte of every channel matches `levels`.
+    pub(crate) fn reproducing(
+        mean: &[f64; 3],
+        std: &[f64; 3],
+        levels: &[[[u8; 4]; 256]; 3],
+    ) -> Option<Self> {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (mean, std, levels);
+            None
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !avx2::detected() {
+                return None;
+            }
+            let scale = 2.0_f64.powi(-30);
+            let formula = Self {
+                slope: std::array::from_fn(|c| (scale / std[c]) as f32),
+                intercept: std::array::from_fn(|c| (-mean[c] / std[c]) as f32),
+                pad: std::array::from_fn(|c| levels[c][0]),
+            };
+            let (input, mut out): ([u8; 256], _) = (std::array::from_fn(|i| i as u8), [0u8; 1024]);
+            let ok = (0..3).all(|c| {
+                formula.write_run(&mut out, &input, c);
+                out.as_chunks::<4>().0 == levels[c]
+            });
+            ok.then_some(formula)
+        }
+    }
+
+    /// Converts contiguous byte run `src` for `channel` into `f32` bytes.
+    #[inline]
+    pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        #[cfg(target_arch = "x86_64")]
+        avx2::write_f32_broadcast_run(dst, src, self.slope[channel], self.intercept[channel]);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self, dst, src, channel);
+    }
+
+    /// Writes `layout`'s patches from interleaved RGB `rgb` as `f32` bytes.
+    #[inline]
+    pub(crate) fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        #[cfg(target_arch = "x86_64")]
+        avx2::write_f32_broadcast_patches(dst, rgb, layout, self.pad, (self.slope, self.intercept));
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (self, dst, rgb, layout);
+    }
 }
 
 /// The arithmetic of a reference processor that rescales and normalizes in
@@ -2611,6 +2676,225 @@ mod avx2 {
         for (out, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             *out = (steps_bits_scalar(value, factor, mean) & 0xffff_0000).to_le_bytes();
         }
+    }
+
+    /// Broadcast shuffle masks for bytes `0..8` and `8..16` of `(chunk, chunk)`.
+    const BCAST_RUN: [[u8; 32]; 2] = {
+        let (mut m, mut i) = ([[0u8; 32]; 2], 0);
+        while i < 32 {
+            (m[0][i], m[1][i], i) = ((i / 4) as u8, (8 + i / 4) as u8, i + 1);
+        }
+        m
+    };
+
+    /// Gather-broadcast masks for sequential RGB pixels 0..8 and 8..16.
+    const GATHER_BCAST: [[[[u8; 32]; 2]; 2]; 3] = {
+        let (mut masks, mut ch) = ([[[[0x80; 32]; 2]; 2]; 3], 0);
+        while ch < 3 {
+            let mut i = 0;
+            while i < 32 {
+                let (lane, byte) = (i / 4, i % 4);
+                let (b_lo, b_hi) = (3 * lane + ch, 3 * (8 + lane) + ch);
+                masks[ch][0][b_lo / 16][4 * lane + byte] = (b_lo % 16) as u8;
+                masks[ch][1][(b_hi - 16) / 16][4 * lane + byte] = ((b_hi - 16) % 16) as u8;
+                i += 1;
+            }
+            ch += 1;
+        }
+        masks
+    };
+
+    /// Copies `dst.len()` (`<= 64`) leading bytes from `src` inline.
+    #[inline(always)]
+    fn store_f32_head(dst: &mut [u8], src: &[u8; 64]) {
+        debug_assert!(dst.len() <= 64);
+        if let Some(rest) = dst.len().checked_sub(32) {
+            dst[..32].copy_from_slice(&src[..32]);
+            copy_head(&mut dst[32..], &src[32..32 + rest]);
+        } else {
+            copy_head(dst, &src[..dst.len()]);
+        }
+    }
+
+    macro_rules! f32_bcast_8 {
+        ($u:expr, $one:expr, $s:expr, $i:expr, $op:ident) => {
+            bytemuck::must_cast::<__m256, [u8; 32]>($op!(
+                _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_srli_epi32::<2>($u), $one)),
+                $s,
+                $i
+            ))
+        };
+    }
+
+    macro_rules! write_f32_broadcast_run_body {
+        ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $op:ident) => {{
+            let n = $src.len().min($dst.len() / 4);
+            let (src, dst) = (&$src[..n], &mut $dst[..n * 4]);
+            let (sl, ic, one) = (
+                _mm256_set1_ps($slope),
+                _mm256_set1_ps($intercept),
+                _mm256_set1_epi32(1),
+            );
+            let [lo_m, hi_m]: [__m256i; 2] = bytemuck::must_cast(BCAST_RUN);
+            macro_rules! run16 {
+                ($c:expr) => {{
+                    let c: __m128i = bytemuck::must_cast($c);
+                    let v = _mm256_set_m128i(c, c);
+                    bytemuck::must_cast::<[[u8; 32]; 2], [u8; 64]>([
+                        f32_bcast_8!(_mm256_shuffle_epi8(v, lo_m), one, sl, ic, $op),
+                        f32_bcast_8!(_mm256_shuffle_epi8(v, hi_m), one, sl, ic, $op),
+                    ])
+                }};
+            }
+            let ((c32, r32), (o128, or128)) = (src.as_chunks::<32>(), dst.as_chunks_mut::<128>());
+            for (c, o) in c32.iter().zip(o128) {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*c);
+                *o = bytemuck::must_cast([run16!(c0), run16!(c1)]);
+            }
+            let ((c16, rest), (o64, orest)) = (r32.as_chunks::<16>(), or128.as_chunks_mut::<64>());
+            for (c, o) in c16.iter().zip(o64) {
+                *o = run16!(*c);
+            }
+            if !rest.is_empty() {
+                store_f32_head(orest, &run16!(load_head::<16>(rest)));
+            }
+        }};
+    }
+
+    macro_rules! write_f32_broadcast_patches_body {
+        ($dst:expr, $rgb:expr, $layout:expr, $pad:expr, $slope:expr, $intercept:expr, $op:ident) => {{
+            let (slope, intercept, one) = (
+                $slope.map(|v| _mm256_set1_ps(v)),
+                $intercept.map(|v| _mm256_set1_ps(v)),
+                _mm256_set1_epi32(1),
+            );
+            macro_rules! patch16 {
+                ($px:expr) => {{
+                    let [t0, t1, t2]: [__m128i; 3] = bytemuck::must_cast($px);
+                    let (aa, bb, cc) = (
+                        _mm256_set_m128i(t0, t0),
+                        _mm256_set_m128i(t1, t1),
+                        _mm256_set_m128i(t2, t2),
+                    );
+                    macro_rules! ch_out {
+                        ($ch:expr) => {{
+                            let u0 = _mm256_or_si256(
+                                _mm256_shuffle_epi8(
+                                    aa,
+                                    bytemuck::must_cast(GATHER_BCAST[$ch][0][0]),
+                                ),
+                                _mm256_shuffle_epi8(
+                                    bb,
+                                    bytemuck::must_cast(GATHER_BCAST[$ch][0][1]),
+                                ),
+                            );
+                            let u1 = _mm256_or_si256(
+                                _mm256_shuffle_epi8(
+                                    bb,
+                                    bytemuck::must_cast(GATHER_BCAST[$ch][1][0]),
+                                ),
+                                _mm256_shuffle_epi8(
+                                    cc,
+                                    bytemuck::must_cast(GATHER_BCAST[$ch][1][1]),
+                                ),
+                            );
+                            bytemuck::must_cast::<[[u8; 32]; 2], [u8; 64]>([
+                                f32_bcast_8!(u0, one, slope[$ch], intercept[$ch], $op),
+                                f32_bcast_8!(u1, one, slope[$ch], intercept[$ch], $op),
+                            ])
+                        }};
+                    }
+                    [ch_out!(0), ch_out!(1), ch_out!(2)]
+                }};
+            }
+            $layout.rows($dst, $rgb, $pad, |[red, green, blue], pixels| {
+                let ((rs, rt), (gs, gt), (bs, bt)) = (
+                    red.as_chunks_mut::<64>(),
+                    green.as_chunks_mut::<64>(),
+                    blue.as_chunks_mut::<64>(),
+                );
+                let mut rest = pixels;
+                for ((r, g), b) in rs.iter_mut().zip(gs).zip(bs) {
+                    let Some((win, after)) = rest.split_first_chunk::<48>() else {
+                        return;
+                    };
+                    [*r, *g, *b] = patch16!(*win);
+                    rest = after;
+                }
+                if !rt.is_empty() {
+                    let win = rest
+                        .first_chunk::<48>()
+                        .copied()
+                        .unwrap_or_else(|| load_head::<48>(rest));
+                    let [r, g, b] = patch16!(win);
+                    store_f32_head(rt, &r);
+                    store_f32_head(gt, &g);
+                    store_f32_head(bt, &b);
+                }
+            });
+        }};
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn f32_bcast_run_fma(d: &mut [u8], s: &[u8], sl: f32, ic: f32) {
+        write_f32_broadcast_run_body!(d, s, sl, ic, fma_op);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn f32_bcast_run_avx2(d: &mut [u8], s: &[u8], sl: f32, ic: f32) {
+        write_f32_broadcast_run_body!(d, s, sl, ic, mul_add_op);
+    }
+
+    /// Converts contiguous byte run `src` into `f32` bytes via broadcast math.
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
+    pub(super) fn write_f32_broadcast_run(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+        affine_dispatch!(
+            f32_bcast_run_fma(dst, src, slope, intercept),
+            f32_bcast_run_avx2(dst, src, slope, intercept),
+            for (o, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *o = f32_broadcast_scalar(v, slope, intercept);
+            }
+        );
+    }
+
+    #[inline]
+    fn f32_broadcast_scalar(value: u8, slope: f32, intercept: f32) -> [u8; 4] {
+        ((((u32::from(value) * 0x0101_0101) >> 2) + 1) as f32 * slope + intercept).to_le_bytes()
+    }
+
+    type F32PatchCfg<'a> = (&'a [[u8; 4]; 3], &'a [f32; 3], &'a [f32; 3]);
+
+    #[target_feature(enable = "avx2,fma")]
+    fn f32_p_fma(d: &mut [u8], r: &[u8], l: &PatchGrid, c: F32PatchCfg<'_>) {
+        write_f32_broadcast_patches_body!(d, r, l, *c.0, *c.1, *c.2, fma_op);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn f32_p_avx2(d: &mut [u8], r: &[u8], l: &PatchGrid, c: F32PatchCfg<'_>) {
+        write_f32_broadcast_patches_body!(d, r, l, *c.0, *c.1, *c.2, mul_add_op);
+    }
+
+    /// Writes `layout`'s patches from interleaved RGB `rgb` via broadcast math.
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
+    pub(super) fn write_f32_broadcast_patches(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 4]; 3],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        affine_dispatch!(
+            f32_p_fma(dst, rgb, layout, (&pad, &affine.0, &affine.1)),
+            f32_p_avx2(dst, rgb, layout, (&pad, &affine.0, &affine.1)),
+            layout.rows(dst, rgb, pad, |cells, pixels| {
+                let pixels = pixels.as_chunks::<3>().0;
+                for (ch, cells) in cells.into_iter().enumerate() {
+                    for (out, px) in cells.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                        *out = f32_broadcast_scalar(px[ch], affine.0[ch], affine.1[ch]);
+                    }
+                }
+            })
+        );
     }
 }
 
