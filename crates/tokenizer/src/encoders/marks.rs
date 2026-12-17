@@ -34,19 +34,43 @@ macro_rules! control {
 }
 pub(crate) use control;
 
-/// Whether `text` carries either mark: one pass over the bytes for the lead
-/// byte the two marks share (`EF B7 90` and `EF B7 91`), which a request's
-/// strings rarely contain, so the many strings of a tool schema cost one
-/// scan each (a `str::contains` per mark would cost two searches each).
+/// Minimum inner slice length before dispatching to `memchr` instead of a byte loop.
+const MEMCHR_THRESHOLD: usize = 16;
+
+/// Whether `text` carries either control mark (`EF B7 90` or `EF B7 91`).
 pub(crate) fn has_marks(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut from = 0;
-    while let Some(at) = bytes[from..].iter().position(|&b| b == 0xEF) {
-        let at = from + at;
-        if bytes.get(at + 1) == Some(&0xB7) && matches!(bytes.get(at + 2), Some(0x90 | 0x91)) {
+    if bytes.len() < 3 {
+        return false;
+    }
+    let end = bytes.len() - 1;
+    let mut from = 1;
+    if end - from < MEMCHR_THRESHOLD {
+        while from < end {
+            if bytes[from] == MIDDLE
+                && bytes[from - 1] == 0xEF
+                && matches!(bytes[from + 1], 0x90 | 0x91)
+            {
+                return true;
+            }
+            from += 1;
+        }
+        return false;
+    }
+    has_marks_long(bytes)
+}
+
+/// Out-of-line SIMD scan for [`has_marks`] on inputs at or above [`MEMCHR_THRESHOLD`].
+#[inline(never)]
+fn has_marks_long(bytes: &[u8]) -> bool {
+    let end = bytes.len() - 1;
+    let mut from = 1;
+    while let Some(at) = memchr::memchr(MIDDLE, &bytes[from..end]) {
+        let pos = from + at;
+        if bytes[pos - 1] == 0xEF && matches!(bytes[pos + 1], 0x90 | 0x91) {
             return true;
         }
-        from = at + 1;
+        from = pos + 1;
     }
     false
 }
@@ -140,30 +164,12 @@ fn stripped(value: &Value) -> Value {
 /// The byte both marks hold in the middle (`EF B7 90` and `EF B7 91`).
 const MIDDLE: u8 = 0xB7;
 
-/// The first place of [`MIDDLE`] in `bytes`, read eight bytes a step: with
-/// every [`MIDDLE`] of a step turned to zero, the step holds a zero byte
-/// exactly when taking one from each byte sets a high bit that was clear.
-/// No ASCII character holds the byte, and no fullwidth bar of a control
-/// spelling does, so most steps of a Latin-script prompt pass. A letter
-/// that holds it (Greek eta, Cyrillic ze, some CJK characters) stops the
-/// scan for one look at that place.
+/// First index of [`MIDDLE`] in `bytes`, using `memchr` at or above [`MEMCHR_THRESHOLD`].
 fn middle(bytes: &[u8]) -> Option<usize> {
-    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
-    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
-    const MIDDLES: u64 = u64::from_ne_bytes([MIDDLE; 8]);
-    let (steps, _) = bytes.as_chunks::<8>();
-    let clear = steps
-        .iter()
-        .take_while(|step| {
-            let step = u64::from_ne_bytes(**step) ^ MIDDLES;
-            step.wrapping_sub(ONES) & !step & HIGHS == 0
-        })
-        .count();
-    let read = clear * 8;
-    bytes[read..]
-        .iter()
-        .position(|&byte| byte == MIDDLE)
-        .map(|at| read + at)
+    if bytes.len() < MEMCHR_THRESHOLD {
+        return bytes.iter().position(|&byte| byte == MIDDLE);
+    }
+    memchr::memchr(MIDDLE, bytes)
 }
 
 /// Calls `piece` with each stretch of a marked prompt, in order: the
@@ -631,6 +637,118 @@ mod tests {
         ] {
             assert!(segments(malformed).is_err(), "{malformed:?}");
             assert!(flatten(malformed).is_err(), "{malformed:?}");
+        }
+    }
+
+    fn has_marks_oracle(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut from = 0;
+        while let Some(at) = bytes[from..].iter().position(|&b| b == 0xEF) {
+            let at = from + at;
+            if bytes.get(at + 1) == Some(&0xB7) && matches!(bytes.get(at + 2), Some(0x90 | 0x91)) {
+                return true;
+            }
+            from = at + 1;
+        }
+        false
+    }
+
+    /// Compares `has_marks` and `middle` against the byte walk across edge cases
+    /// and a seeded sweep of one million strings.
+    #[test]
+    fn has_marks_and_middle_match_byte_walk_oracle() {
+        let check = |s: &str| {
+            let got = has_marks(s);
+            let want = has_marks_oracle(s);
+            assert_eq!(got, want, "has_marks mismatch on len={} {s:?}", s.len());
+            assert_eq!(
+                middle(s.as_bytes()),
+                s.as_bytes().iter().position(|&b| b == MIDDLE),
+                "middle mismatch on len={}",
+                s.len()
+            );
+        };
+
+        // Empty, tiny, single-byte, cut-short trailing bytes, and repeated 0xEF/0xB7.
+        check("");
+        check("a");
+        check("ab");
+        check("η");
+        check("з");
+        check("\u{FF01}");
+        check("\u{FDD2}");
+        check("\u{FDCF}");
+        assert_eq!(middle(&[0xEF]), None);
+        assert_eq!(middle(&[0xEF, 0xB7]), Some(1));
+        assert_eq!(middle(&[0xEF, 0xEF, 0xEF, 0xB7]), Some(3));
+        assert_eq!(middle(&[0xB7]), Some(0));
+
+        // Every mark and back-to-back pair at offsets 0..=80, ASCII and multibyte neighbors.
+        let mut buf = String::new();
+        for offset in 0..=80 {
+            for mark_seq in [
+                "\u{FDD0}",
+                "\u{FDD1}",
+                "\u{FDD0}\u{FDD1}",
+                "\u{FDD1}\u{FDD0}",
+                "\u{FDD0}\u{FDD0}",
+                "\u{FDD2}",
+                "\u{FDCF}",
+            ] {
+                for pad in ["a", "η", "\u{FF01}", "中"] {
+                    buf.clear();
+                    while buf.len() < offset {
+                        buf.push_str(pad);
+                    }
+                    buf.push_str(mark_seq);
+                    check(&buf);
+                    buf.push_str("η\u{FF01}z");
+                    check(&buf);
+                }
+            }
+        }
+
+        // 1 MiB unmarked and 1 MiB with one mark in the last three bytes.
+        let mut meg = "a".repeat(1_048_576);
+        check(&meg);
+        meg.truncate(1_048_573);
+        meg.push(START);
+        assert!(has_marks(&meg));
+        check(&meg);
+        meg.pop();
+        meg.push(END);
+        assert!(has_marks(&meg));
+        check(&meg);
+
+        // Seeded sweep of 1,000,000 strings reusing one buffer.
+        const ATOMS: &[&str] = &[
+            "a", "bc", "01234567", "η", "з", "\u{FF01}", "\u{FEFF}", "\u{FDD2}", "\u{FDCF}",
+            "中文", "\u{FDD0}", "\u{FDD1}",
+        ];
+        let mut st = 0x517C_C1B7_2722_0A95u64;
+        for _ in 0..1_000_000 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            let n = (st as usize) % 10;
+            buf.clear();
+            for _ in 0..n {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                // Keep marks rarer (~1/24 per atom) so both unmarked and marked strings hit.
+                let idx = if (st & 31) == 0 {
+                    10 + ((st >> 5) as usize & 1)
+                } else {
+                    (st as usize) % 10
+                };
+                buf.push_str(ATOMS[idx]);
+            }
+            assert_eq!(has_marks(&buf), has_marks_oracle(&buf));
+            assert_eq!(
+                middle(buf.as_bytes()),
+                buf.as_bytes().iter().position(|&b| b == MIDDLE)
+            );
         }
     }
 }
