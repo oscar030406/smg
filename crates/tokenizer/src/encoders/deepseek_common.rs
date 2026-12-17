@@ -15,7 +15,7 @@
 //! rendering and tools template are different algorithms and texts under
 //! some of the same names; they stay in `deepseek_v32.rs`.
 
-use std::{borrow::Cow, fmt::Write as _, sync::OnceLock};
+use std::{borrow::Cow, sync::OnceLock};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use serde_json::{json, Value};
@@ -685,6 +685,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     )
 }
 
+/// Header written before a truthy system or developer `response_format` schema.
+const RESPONSE_FORMAT_HEADER: &str =
+    "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
+
 /// The tools template and the response format a system or developer turn
 /// carries, each after a blank line, when the turn has them; `render_tools`
 /// is the dialect's tools template.
@@ -699,12 +703,8 @@ pub(super) fn push_tools_and_response_format(
         prompt.push_str(&render_tools(tools));
     }
     if let Some(schema) = response_format {
-        prompt.push_str("\n\n");
-        let _ = write!(
-            prompt,
-            "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
-            to_json(schema)
-        );
+        prompt.push_str(RESPONSE_FORMAT_HEADER);
+        prompt.push_str(&to_json(schema));
     }
 }
 
@@ -803,22 +803,36 @@ pub(super) fn prompt_capacity(
     let mut raw_bytes = 0usize;
     let mut has_tools = request_tools.is_some_and(|tools| !tools.is_empty());
     for msg in messages {
-        if let Some(content) = msg.get("content") {
-            match content {
-                Value::String(s) => raw_bytes = raw_bytes.saturating_add(s.len()),
-                other => raw_bytes = raw_bytes.saturating_add(json_byte_estimate(other)),
-            }
-        }
-        if let Some(Value::Array(blocks)) = msg.get("content_blocks") {
-            // Only count content_blocks when string content did not already account for them.
-            if !matches!(msg.get("content"), Some(Value::String(s)) if !s.is_empty()) {
+        // V4.1 renders non-empty `content_blocks` instead of `content`; V3.2 ignores blocks.
+        match msg
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .filter(|blocks| !blocks.is_empty())
+        {
+            Some(blocks) => {
                 for block in blocks {
-                    raw_bytes = raw_bytes.saturating_add(json_byte_estimate(block));
+                    let block_bytes = match text(block, "type") {
+                        "text" => text(block, "text").len().saturating_add(2),
+                        "tool_result" => block
+                            .get("content")
+                            .map_or(0, json_byte_estimate)
+                            .saturating_add(30),
+                        other => other.len().saturating_add(18),
+                    };
+                    raw_bytes = raw_bytes.saturating_add(block_bytes);
                 }
             }
+            None => match msg.get("content") {
+                Some(Value::String(s)) => raw_bytes = raw_bytes.saturating_add(s.len()),
+                Some(other) => raw_bytes = raw_bytes.saturating_add(json_byte_estimate(other)),
+                None => {}
+            },
         }
-        if let Some(Value::String(r)) = msg.get("reasoning_content") {
-            raw_bytes = raw_bytes.saturating_add(r.len());
+        // Neither renderer emits reasoning outside thinking mode.
+        if thinking {
+            if let Some(Value::String(r)) = msg.get("reasoning_content") {
+                raw_bytes = raw_bytes.saturating_add(r.len());
+            }
         }
         if let Some(Value::Array(tcs)) = msg.get("tool_calls") {
             for tc in tcs {
@@ -833,6 +847,13 @@ pub(super) fn prompt_capacity(
                 for tool in tools {
                     raw_bytes = raw_bytes.saturating_add(json_byte_estimate(tool));
                 }
+            }
+        }
+        if matches!(text(msg, "role"), "system" | "developer") {
+            if let Some(schema) = msg.get("response_format").filter(|v| truthy(v)) {
+                raw_bytes = raw_bytes
+                    .saturating_add(RESPONSE_FORMAT_HEADER.len())
+                    .saturating_add(json_byte_estimate(schema));
             }
         }
     }
@@ -1281,7 +1302,8 @@ mod tests {
             (&turns20, Some(tools.as_slice())),
             (&big, None),
         ] {
-            let cap = prompt_capacity(msgs, req_tools, p41.add_default_bos_token, true);
+            let merged = merge_tool_messages(msgs.clone(), IncomingBlocks::Kept);
+            let cap = prompt_capacity(&merged, req_tools, p41.add_default_bos_token, true);
             let out = deepseek_v41::render_messages(
                 msgs.clone(),
                 req_tools,
