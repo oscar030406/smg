@@ -1382,6 +1382,30 @@ mod tests {
                 assert_eq!(out.capacity(), cap, "merged V4.1 turn reallocated");
             }
         }
+        // Single-block merged V4.1 user turn must reserve the exact same bytes as pre-merge
+        // (the 2-byte `\n\n` block separator applies only between blocks after the first).
+        let single_user = vec![json!({ "role": "user", "content": "hello" })];
+        let single_merged = merge_tool_messages(single_user.clone(), IncomingBlocks::Kept);
+        assert_eq!(
+            prompt_capacity(&single_merged, None, p41.add_default_bos_token, false),
+            prompt_capacity(&single_user, None, p41.add_default_bos_token, false),
+            "single-block merged turn must not count a leading block separator",
+        );
+        let one_blk = vec![json!({
+            "role": "user",
+            "content_blocks": [{ "type": "text", "text": "abcd" }],
+        })];
+        let two_blk = vec![json!({
+            "role": "user",
+            "content_blocks": [
+                { "type": "text", "text": "ab" },
+                { "type": "text", "text": "cd" },
+            ],
+        })];
+        assert_eq!(
+            prompt_capacity(&two_blk, None, false, false),
+            prompt_capacity(&one_blk, None, false, false) + 2,
+        );
 
         // 2. Chat mode must not reserve 1 MiB for unemitted historical reasoning_content.
         let chat_reasoning = vec![
