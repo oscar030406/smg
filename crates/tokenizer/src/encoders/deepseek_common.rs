@@ -1345,4 +1345,269 @@ mod tests {
             MAX_PROMPT_PREALLOC
         );
     }
+
+    /// Pins merged user turns, chat-mode reasoning exclusion, and response-format schemas.
+    #[test]
+    fn prompt_capacity_handles_merged_turns_chat_reasoning_and_response_formats() {
+        use super::super::{deepseek_v32, deepseek_v41};
+
+        let p32 = deepseek_v32::EncodeParams::default();
+        let p41 = deepseek_v41::EncodeParams::default();
+
+        // 1. Merged V4.1 user turns (1 B + 100 KiB) and folded tool results do not regrow.
+        let merged_users = vec![
+            json!({ "role": "user", "content": "x" }),
+            json!({ "role": "user", "content": "y".repeat(102_400) }),
+        ];
+        let merged_tool = vec![
+            json!({ "role": "user", "content": "q" }),
+            json!({
+                "role": "assistant", "content": "",
+                "tool_calls": [{ "type": "function", "function": { "name": "f", "arguments": "{\"k\":1}" } }]
+            }),
+            json!({ "role": "tool", "content": "t".repeat(102_400) }),
+            json!({ "role": "user", "content": "next" }),
+        ];
+        for msgs in [&merged_users, &merged_tool] {
+            for mode in [
+                deepseek_v41::ThinkingMode::Chat,
+                deepseek_v41::ThinkingMode::Thinking,
+            ] {
+                let thinking = mode == deepseek_v41::ThinkingMode::Thinking;
+                let merged = merge_tool_messages(msgs.clone(), IncomingBlocks::Kept);
+                let cap = prompt_capacity(&merged, None, p41.add_default_bos_token, thinking);
+                let out = deepseek_v41::render_messages(msgs.clone(), None, mode, &p41).unwrap();
+                assert!(out.len() <= cap, "len={} cap={cap}", out.len());
+                assert_eq!(out.capacity(), cap, "merged V4.1 turn reallocated");
+            }
+        }
+
+        // 2. Chat mode must not reserve 1 MiB for unemitted historical reasoning_content.
+        let chat_reasoning = vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({ "role": "assistant", "content": "ok", "reasoning_content": "r".repeat(1024 * 1024) }),
+            json!({ "role": "user", "content": "next" }),
+        ];
+        let cap32 = prompt_capacity(&chat_reasoning, None, p32.add_default_bos_token, false);
+        assert!(cap32 < 4096, "chat mode reserved reasoning: cap={cap32}");
+        let out32 =
+            deepseek_v32::render_messages(&chat_reasoning, deepseek_v32::ThinkingMode::Chat, &p32)
+                .unwrap();
+        assert_eq!(out32.capacity(), cap32);
+
+        let merged_r = merge_tool_messages(chat_reasoning.clone(), IncomingBlocks::Kept);
+        let cap41 = prompt_capacity(&merged_r, None, p41.add_default_bos_token, false);
+        assert!(
+            cap41 < 4096,
+            "V4.1 chat mode reserved reasoning: cap={cap41}"
+        );
+        let out41 = deepseek_v41::render_messages(
+            chat_reasoning,
+            None,
+            deepseek_v41::ThinkingMode::Chat,
+            &p41,
+        )
+        .unwrap();
+        assert_eq!(out41.capacity(), cap41);
+
+        // 3. Truthy system and developer response_format schemas (including deepseek_v41 fixture).
+        let dev_fmt = vec![json!({
+            "role": "developer",
+            "content": "Answer in one word.",
+            "response_format": { "type": "json_object" },
+        })];
+        let sys_fmt = vec![
+            json!({
+                "role": "system",
+                "content": "Be brief.",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "reply",
+                        "schema": { "type": "object", "properties": { "a": { "type": "string" } } }
+                    }
+                },
+            }),
+            json!({ "role": "user", "content": "go" }),
+        ];
+        let falsy_fmt = vec![json!({
+            "role": "developer",
+            "content": "Answer in one word.",
+            "response_format": {},
+        })];
+        let plain_dev = vec![json!({ "role": "developer", "content": "Answer in one word." })];
+        assert_eq!(
+            prompt_capacity(&falsy_fmt, None, true, false),
+            prompt_capacity(&plain_dev, None, true, false)
+        );
+        for msgs in [&dev_fmt, &sys_fmt] {
+            for mode in [
+                deepseek_v32::ThinkingMode::Chat,
+                deepseek_v32::ThinkingMode::Thinking,
+            ] {
+                let thinking = mode == deepseek_v32::ThinkingMode::Thinking;
+                let cap = prompt_capacity(msgs, None, p32.add_default_bos_token, thinking);
+                let out = deepseek_v32::render_messages(msgs, mode, &p32).unwrap();
+                assert!(out.len() <= cap, "v32 schema len={} cap={cap}", out.len());
+                assert_eq!(out.capacity(), cap, "v32 schema reallocated");
+            }
+            for mode in [
+                deepseek_v41::ThinkingMode::Chat,
+                deepseek_v41::ThinkingMode::Thinking,
+            ] {
+                let thinking = mode == deepseek_v41::ThinkingMode::Thinking;
+                let merged = merge_tool_messages(msgs.clone(), IncomingBlocks::Kept);
+                let cap = prompt_capacity(&merged, None, p41.add_default_bos_token, thinking);
+                let out = deepseek_v41::render_messages(msgs.clone(), None, mode, &p41).unwrap();
+                assert!(out.len() <= cap, "v41 schema len={} cap={cap}", out.len());
+                assert_eq!(out.capacity(), cap, "v41 schema reallocated");
+            }
+        }
+
+        // 4. Sweeps both renderers across thinking, tools, schemas, and 100 KiB / 2 MiB turns.
+        let big_schema = json!({
+            "type": "json_schema",
+            "properties": { "summary": { "type": "string" }, "items": { "type": "array" } }
+        });
+        let tool_def = vec![json!({
+            "type": "function",
+            "function": { "name": "fetch", "description": "Fetch doc", "parameters": { "type": "object" } }
+        })];
+        let sweep: Vec<(Vec<Value>, Option<&[Value]>)> = vec![
+            (
+                vec![
+                    json!({ "role": "system", "content": "sys", "response_format": big_schema }),
+                    json!({ "role": "user", "content": "a".repeat(100 * 1024) }),
+                    json!({ "role": "assistant", "content": "b".repeat(4096), "reasoning_content": "c".repeat(8192) }),
+                    json!({ "role": "user", "content": "d" }),
+                    json!({ "role": "user", "content": "e".repeat(100 * 1024) }),
+                ],
+                Some(tool_def.as_slice()),
+            ),
+            (
+                vec![
+                    json!({ "role": "developer", "content": "rules", "response_format": { "type": "json_object" } }),
+                    json!({ "role": "user", "content": "u".repeat(2 * 1024 * 1024) }),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    json!({ "role": "user", "content": "first" }),
+                    json!({ "role": "assistant", "content": "ans", "reasoning_content": "t".repeat(100 * 1024) }),
+                    json!({ "role": "user", "content": "second" }),
+                    json!({ "role": "assistant", "content": "done", "reasoning_content": "z".repeat(4096) }),
+                ],
+                None,
+            ),
+        ];
+        for (msgs, req_tools) in &sweep {
+            for mode in [
+                deepseek_v32::ThinkingMode::Chat,
+                deepseek_v32::ThinkingMode::Thinking,
+            ] {
+                let out = deepseek_v32::render_messages(msgs, mode, &p32).unwrap();
+                assert!(out.capacity() >= out.len());
+                let thinking = mode == deepseek_v32::ThinkingMode::Thinking;
+                let mut effective = msgs.clone();
+                if thinking && p32.drop_thinking {
+                    let v32_kept = ["user", "system", "tool"];
+                    let last = find_last_user_index(&effective);
+                    if drop_thinking_would_change(&effective, last, &v32_kept) {
+                        effective = drop_thinking_messages(effective, last, &v32_kept);
+                    }
+                }
+                let cap = prompt_capacity(&effective, None, p32.add_default_bos_token, thinking);
+                assert_eq!(out.capacity(), cap, "v32 sweep reallocated");
+            }
+            for mode in [
+                deepseek_v41::ThinkingMode::Chat,
+                deepseek_v41::ThinkingMode::Thinking,
+            ] {
+                let thinking = mode == deepseek_v41::ThinkingMode::Thinking;
+                let out =
+                    deepseek_v41::render_messages(msgs.clone(), *req_tools, mode, &p41).unwrap();
+                assert!(out.capacity() >= out.len());
+                let mut effective = merge_tool_messages(msgs.clone(), IncomingBlocks::Kept);
+                let has_any_tools =
+                    req_tools.is_some_and(|t| !t.is_empty()) || effective.iter().any(has_tools);
+                if thinking && p41.drop_thinking && !has_any_tools {
+                    let last = effective.iter().rposition(|m| {
+                        matches!(text(m, "role"), "user" | "developer")
+                            || (text(m, "role") == "system" && effective.len() > 1)
+                    });
+                    effective = drop_thinking_messages(effective, last, KEPT_ROLES);
+                }
+                let cap =
+                    prompt_capacity(&effective, *req_tools, p41.add_default_bos_token, thinking);
+                assert!(
+                    out.len() <= cap,
+                    "v41 sweep grew: len={} cap={cap}",
+                    out.len()
+                );
+            }
+        }
+    }
+
+    /// Pins `drop_thinking_would_change` against `drop_thinking_messages` over generated lists.
+    #[test]
+    fn drop_thinking_would_change_matches_drop_thinking_messages() {
+        let roles = [
+            "system",
+            "developer",
+            "user",
+            "assistant",
+            "tool",
+            "latest_reminder",
+            "direct_search_results",
+            "custom",
+        ];
+        let kept_sets: &[&[&str]] = &[KEPT_ROLES, &["user", "system", "tool"]];
+        let mut rng = 0x5EED_D209_1234_5678u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // Exhaustive 1- and 2-message lists plus 300 generated multi-turn lists.
+        let mut lists: Vec<Vec<Value>> = Vec::new();
+        for &r in &roles {
+            for has_r in [false, true] {
+                let mut m = json!({ "role": r, "content": "x" });
+                if has_r {
+                    m["reasoning_content"] = json!("thought");
+                }
+                lists.push(vec![m]);
+            }
+        }
+        for _ in 0..300 {
+            let len = (next() as usize % 6) + 1;
+            let mut list = Vec::with_capacity(len);
+            for _ in 0..len {
+                let r = roles[next() as usize % roles.len()];
+                let mut m = json!({ "role": r, "content": "x" });
+                if (next() & 1) == 1 {
+                    m["reasoning_content"] = json!("thought");
+                }
+                list.push(m);
+            }
+            lists.push(list);
+        }
+
+        for list in &lists {
+            for &kept in kept_sets {
+                for last in (0..list.len()).map(Some).chain(std::iter::once(None)) {
+                    let would = drop_thinking_would_change(list, last, kept);
+                    let dropped = drop_thinking_messages(list.clone(), last, kept);
+                    assert_eq!(
+                        would,
+                        dropped != *list,
+                        "mismatch for kept={kept:?} last={last:?} list={list:?}"
+                    );
+                }
+            }
+        }
+    }
 }
